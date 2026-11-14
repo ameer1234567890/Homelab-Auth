@@ -13,21 +13,35 @@ on:
 
 env:
   BUILD_PLATFORMS: linux/amd64,linux/arm64,linux/arm/v7
+  DOCKERHUB_IMAGE: ameer1234567890/homelab-auth
 
 jobs:
   docker:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       -
         name: Check out
         uses: actions/checkout@v6
       -
+        name: Set GHCR image name
+        # ghcr.io requires a lowercase repository path
+        run: echo "GHCR_IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/homelab-auth" >> "$GITHUB_ENV"
+      -
         name: Docker meta
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ameer1234567890/homelab-auth
-          tags: type=semver,pattern={{version}}
+          images: |
+            ${{ env.DOCKERHUB_IMAGE }}
+            ${{ env.GHCR_IMAGE }}
+          # Pushing a version tag (v1.2.3) publishes 1.2.3 and, for stable versions, latest.
+          # A manual run publishes the tag you enter, on both registries.
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=${{ github.event.inputs.tags || 'latest' }},enable=${{ github.event_name == 'workflow_dispatch' }}
       -
         name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -41,9 +55,17 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       -
+        name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      -
         name: Build and push
         uses: docker/build-push-action@v7
         with:
           platforms: ${{ env.BUILD_PLATFORMS }}
           push: true
-          tags: ${{ github.event.inputs.tags || steps.meta.outputs.tags }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
