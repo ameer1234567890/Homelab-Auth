@@ -1,7 +1,7 @@
 FROM python:3.13-alpine
 RUN adduser -D -u 10001 app && mkdir -p /data && chown app /data
 WORKDIR /app
-COPY app.py .
+COPY LICENSE app.py ./
 COPY static ./static
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8080

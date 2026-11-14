@@ -92,6 +92,14 @@ background:color-mix(in srgb,var(--primary) 18%,transparent);color:var(--primary
 .role-admin{color:var(--primary);font-weight:600}
 .empty{padding:36px;text-align:center;color:var(--muted)}
 
+/* two-factor */
+.card-body.row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.qr{display:block;margin:0 auto;width:220px;height:220px;image-rendering:pixelated;border-radius:10px;border:1px solid var(--border);background:#fff}
+.center{text-align:center}
+.secret{display:block;text-align:center;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;letter-spacing:.04em;word-break:break-all;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:8px 10px;user-select:all}
+.codes{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;columns:2;column-gap:24px;line-height:1.9;text-align:center;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:14px;user-select:all}
+.chip-gap{margin-left:8px;margin-right:0}
+
 /* audit log */
 select{padding:9px 12px;border-radius:9px;border:1px solid var(--border);background:var(--surface-2);cursor:pointer}
 select:focus-visible{outline:2px solid var(--primary);outline-offset:2px}

@@ -11,15 +11,18 @@ browser ──► auth :8080 ──(after login)──► app:80   (internal doc
 
 ## Run
 ```bash
-docker compose up -d --build
+docker compose up -d
 ```
 Open `http://<host>:8080`. Sign in with **admin / password123**, and you land in the app.
 (The bundled `traefik/whoami` example just prints the headers it received.
 Replace the `app` service with your own and set `UPSTREAM_URL`.)
 
-Using your own compose file? Copy the `auth` service (+ `Dockerfile`, `app.py`, `static/`),
+Using your own compose file? Copy the `auth` service (it uses the published image `ameer1234567890/homelab-auth`),
 make sure the app has **no `ports:`** mapping, and point `UPSTREAM_URL` at its service name and
 container port, e.g. `http://jellyfin:8096`.
+
+To build the image yourself instead, replace the `image:` line with `build: .` and run
+`docker compose up -d --build`.
 
 ## Managing users / signing out
 Everything of this service lives under **`/_auth/`** (that path is reserved, all other paths go to your app):
@@ -48,10 +51,27 @@ multiple `Set-Cookie`, and rewriting of absolute redirects that point at the ups
 | `TRUST_PROXY` | `false` | `true` if another proxy (Caddy/Traefik/NPM) is in front of this container |
 | `SESSION_HOURS` | `168` | Session lifetime |
 | `AUDIT_MAX_ROWS` | `50000` | Audit entries kept; the oldest are pruned beyond this |
+| `REQUIRE_2FA` | `false` | `true` = users without 2FA can only reach `/_auth/` (to set it up), not your app |
+| `TOTP_ISSUER` | `Homelab Auth` | Name shown in the authenticator app |
 | `PUBLIC_URL`, `COOKIE_DOMAIN` | empty | Only for forward-auth mode below |
 
 If you put TLS termination in front (recommended for anything beyond your LAN), point it at
 this container's port 8080, set `COOKIE_SECURE=true` and `TRUST_PROXY=true`.
+
+## Two-factor authentication (TOTP)
+Every user can turn on 2FA under **My account → Two-factor authentication** (works with Aegis, Google
+Authenticator, Authy, 1Password, Bitwarden, …). Turning it on asks for your password, shows a QR code
+(plus a manual key), requires one valid code to confirm, then shows **10 one-time recovery codes** once.
+- Sign-in becomes two steps: password, then a 6-digit code **or** a recovery code. No session exists until both pass.
+- Codes are standard RFC 6238 (SHA-1, 6 digits, 30 s, ±1 step for clock drift). A code can't be reused.
+- Guessing is limited: 5 tries per sign-in attempt, a 1-minute lock per IP+user, and a 5-minute lock per account after 10 bad codes.
+- Turning 2FA off or generating new recovery codes needs your password **and** a valid code. Enabling it signs out your other sessions.
+- Admin: the Users table shows a **2FA** badge; in *Edit user* tick **Reset two-factor authentication** if someone loses their device and recovery codes (this signs them out).
+- Set `REQUIRE_2FA=true` to force everyone to enrol before they can reach the app.
+- Lost your own device *and* recovery codes, and you're the only admin? Stop the container and run
+  `sqlite3 data/auth.db "UPDATE users SET totp_enabled=0, totp_secret='' WHERE username='admin'"`
+  (on the volume's `auth.db`), or delete the volume to start over.
+- Enrollment, disable, reset and 2FA failures all appear in the audit log.
 
 ## Audit log
 Admins get an **Audit log** card at `/_auth/` (stored in the same SQLite file). It records time, event, user,
@@ -84,7 +104,8 @@ forward_auth homelab-auth:8080 {
 - Login throttling (5 failures → 1 min), CSRF header on API writes, strict CSP on the admin UI,
   redirects limited to your own domain. Disabling/deleting a user, or changing their password, signs them out.
 - Everything unauthenticated gets only the login page (browsers) or `401` (API calls, WebSockets).
-- Not included: OIDC/SAML/LDAP, MFA, email password reset.
+- TOTP secrets are stored in the database (needed to verify codes), so protect backups of `auth.db` like you would a password file.
+- Not included: OIDC/SAML/LDAP, passkeys/WebAuthn, email password reset.
 - Don't expose on the internet over plain HTTP, and change `password123`.
 
 ## Backup
@@ -92,3 +113,6 @@ forward_auth homelab-auth:8080 {
 docker compose cp auth:/data/auth.db ./auth-backup.db
 ```
 Never run `docker compose down -v` unless you want to wipe all users.
+
+## License
+MIT. See [LICENSE](LICENSE).

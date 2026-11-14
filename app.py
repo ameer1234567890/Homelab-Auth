@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Homelab Auth: a tiny single-container auth portal.
 SQLite + forward-auth + user management UI. Python standard library only."""
-import hashlib, hmac, http.client, json, os, re, secrets, select, socket, sqlite3, ssl, threading, time
+import base64, hashlib, hmac, http.client, json, os, re, secrets, select, socket, sqlite3, ssl, struct, threading, time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,6 +41,8 @@ if UP_TLS:
         UP_CTX.check_hostname = False
         UP_CTX.verify_mode = ssl.CERT_NONE
 
+REQUIRE_2FA = env("REQUIRE_2FA", "false").lower() == "true"  # users without 2FA can only reach /_auth/ to set it up
+TOTP_ISSUER = env("TOTP_ISSUER", "Homelab Auth")
 AUDIT_MAX_ROWS = int(env("AUDIT_MAX_ROWS", "50000"))  # oldest entries are pruned beyond this
 
 COOKIE = "hl_session"
@@ -127,6 +129,10 @@ def init_db():
           groups TEXT NOT NULL DEFAULT '',
           pw_default INTEGER NOT NULL DEFAULT 0,
           theme TEXT NOT NULL DEFAULT '',
+          totp_secret TEXT NOT NULL DEFAULT '',
+          totp_pending TEXT NOT NULL DEFAULT '',
+          totp_enabled INTEGER NOT NULL DEFAULT 0,
+          totp_last_step INTEGER NOT NULL DEFAULT 0,
           created_at INTEGER NOT NULL,
           last_login INTEGER);
         CREATE TABLE IF NOT EXISTS sessions(
@@ -144,10 +150,18 @@ def init_db():
           ip TEXT NOT NULL DEFAULT '',
           detail TEXT NOT NULL DEFAULT '');
         CREATE INDEX IF NOT EXISTS audit_ts ON audit_log(ts);
+        CREATE TABLE IF NOT EXISTS recovery_codes(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          code_hash TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS recovery_user ON recovery_codes(user_id);
         """)
         cols = [r["name"] for r in con.execute("PRAGMA table_info(users)")]
-        if "theme" not in cols:  # migrate databases created by earlier versions
-            con.execute("ALTER TABLE users ADD COLUMN theme TEXT NOT NULL DEFAULT ''")
+        for name, ddl in (("theme", "TEXT NOT NULL DEFAULT ''"), ("totp_secret", "TEXT NOT NULL DEFAULT ''"),
+                          ("totp_pending", "TEXT NOT NULL DEFAULT ''"), ("totp_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                          ("totp_last_step", "INTEGER NOT NULL DEFAULT 0")):
+            if name not in cols:  # migrate databases created by earlier versions
+                con.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
         if con.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
             con.execute(
                 "INSERT INTO users(username,display_name,password_hash,is_admin,pw_default,created_at)"
@@ -165,6 +179,7 @@ def user_out(r):
     return {"id": r["id"], "username": r["username"], "display_name": r["display_name"],
             "email": r["email"], "is_admin": bool(r["is_admin"]), "disabled": bool(r["disabled"]),
             "groups": [g for g in r["groups"].split(",") if g], "pw_default": bool(r["pw_default"]), "theme": r["theme"],
+            "totp_enabled": bool(r["totp_enabled"]),
             "created_at": r["created_at"], "last_login": r["last_login"]}
 
 
@@ -178,18 +193,88 @@ def throttled(key):
         return bool(rec and rec[1] > time.time())
 
 
-def note_fail(key):
+def note_fail(key, limit=5, lock=60):
     with FAILS_LOCK:
         if len(FAILS) > 10000:
             FAILS.clear()
         count, _ = FAILS.get(key, (0, 0))
         count += 1
-        FAILS[key] = (0, time.time() + 60) if count >= 5 else (count, 0)
+        FAILS[key] = (0, time.time() + lock) if count >= limit else (count, 0)
 
 
 def clear_fail(key):
     with FAILS_LOCK:
         FAILS.pop(key, None)
+
+
+# ---------- two-factor (TOTP, RFC 6238: SHA-1, 6 digits, 30 s) ----------
+RECOVERY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # no look-alike characters
+
+
+def new_totp_secret():
+    return base64.b32encode(secrets.token_bytes(20)).decode()
+
+
+def totp_at(secret, step):
+    digest = hmac.new(base64.b32decode(secret), struct.pack(">Q", step), "sha1").digest()
+    off = digest[-1] & 15
+    return f"{(struct.unpack('>I', digest[off:off + 4])[0] & 0x7FFFFFFF) % 1000000:06d}"
+
+
+def verify_totp(secret, code, last_step=0):
+    """Accepts the current step +/- 1 (clock drift). A step can be used only once. Returns the step or None."""
+    now = int(time.time() // 30)
+    for step in (now - 1, now, now + 1):
+        if step > last_step and hmac.compare_digest(totp_at(secret, step), code):
+            return step
+    return None
+
+
+def norm_code(s):
+    return re.sub(r"[\s-]", "", str(s or "")).lower()[:32]
+
+
+def new_recovery_codes(n=10):
+    return ["".join(secrets.choice(RECOVERY_ALPHABET) for _ in range(5)) + "-" +
+            "".join(secrets.choice(RECOVERY_ALPHABET) for _ in range(5)) for _ in range(n)]
+
+
+MFA, MFA_LOCK = {}, threading.Lock()  # pending second-step logins: token hash -> {uid, exp, tries}
+
+
+def mfa_issue(uid):
+    token, now = secrets.token_urlsafe(24), time.time()
+    with MFA_LOCK:
+        for k in [k for k, v in MFA.items() if v["exp"] < now]:
+            del MFA[k]
+        if len(MFA) > 10000:
+            MFA.clear()
+        MFA[sha(token)] = {"uid": uid, "exp": now + 300, "tries": 0}
+    return token
+
+
+def mfa_peek(token):
+    with MFA_LOCK:
+        rec = MFA.get(sha(token))
+        return dict(rec) if rec and rec["exp"] > time.time() else None
+
+
+def mfa_try(token):
+    """Count an attempt; each sign-in attempt allows 5 guesses, then the password must be re-entered."""
+    with MFA_LOCK:
+        rec = MFA.get(sha(token))
+        if not rec:
+            return False
+        rec["tries"] += 1
+        if rec["tries"] > 5:
+            del MFA[sha(token)]
+            return False
+        return True
+
+
+def mfa_drop(token):
+    with MFA_LOCK:
+        MFA.pop(sha(token), None)
 
 
 # ---------- helpers ----------
@@ -243,7 +328,7 @@ class ApiError(Exception):
 
 CT = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
       ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
-FILES = {"/_auth/": "index.html", "/_auth/app.js": "app.js", "/_auth/theme.js": "theme.js",
+FILES = {"/_auth/": "index.html", "/_auth/app.js": "app.js", "/_auth/theme.js": "theme.js", "/_auth/qr.js": "qr.js",
          "/_auth/style.css": "style.css", "/_auth/favicon.svg": "favicon.svg"}
 
 
@@ -409,12 +494,16 @@ class Handler(BaseHTTPRequestHandler):
     # --- gateway (reverse proxy) ---
     def gate(self):
         user, _ = self.session()
+        wants_page = (self.command == "GET" and "text/html" in self.headers.get("Accept", "")
+                      and not self.headers.get("Upgrade"))
         if not user:
-            wants_page = (self.command == "GET" and "text/html" in self.headers.get("Accept", "")
-                          and not self.headers.get("Upgrade"))
             if wants_page:  # the login page is shown at whatever URL was requested
                 return self.respond(200, (STATIC / "index.html").read_bytes(), CT[".html"])
             return self.respond(401, "Unauthorized")
+        if REQUIRE_2FA and not user["totp_enabled"]:
+            if wants_page:
+                return self.respond(302, headers=[("Location", "/_auth/")])
+            return self.respond(403, "Two-factor authentication must be set up first: open /_auth/")
         self.proxy(user)
 
     def upstream_headers(self, user):
@@ -558,6 +647,10 @@ class Handler(BaseHTTPRequestHandler):
     # --- forward auth ---
     def verify(self, q):
         user, _ = self.session()
+        if user and REQUIRE_2FA and not user["totp_enabled"]:
+            if PUBLIC_URL and (q.get("mode") or [""])[0] != "401":
+                return self.respond(302, headers=[("Location", PUBLIC_URL + "/_auth/")])
+            return self.respond(403, "Two-factor authentication must be set up first")
         if user:
             need = (q.get("group") or [""])[0]
             groups = [g for g in user["groups"].split(",") if g]
@@ -591,12 +684,19 @@ class Handler(BaseHTTPRequestHandler):
         m = self.command
         if p == ["login"] and m == "POST":
             return self.login()
+        if p == ["login", "2fa"] and m == "POST":
+            return self.login_2fa()
+        if len(p) == 3 and p[:2] == ["me", "2fa"] and m == "POST":
+            return self.twofa_api(p[2])
         if p == ["logout"] and m == "POST":
             self.end_session()
             return self.json(200, {"ok": True}, [self.cookie_hdr("", 0)])
         if p == ["me"] and m in ("GET", "HEAD"):
             user, _ = self.need_user()
-            return self.json(200, {"user": user_out(user), "gateway": bool(UP),
+            with closing(db()) as con:
+                left = con.execute("SELECT COUNT(*) FROM recovery_codes WHERE user_id=?", (user["id"],)).fetchone()[0]
+            return self.json(200, {"user": user_out(user), "gateway": bool(UP), "require_2fa": REQUIRE_2FA,
+                                   "recovery_remaining": left,
                                    "redirect": safe_redirect((q.get("rd") or [""])[0])})
         if p == ["me", "theme"] and m == "POST":
             user, _ = self.need_user()
@@ -632,23 +732,138 @@ class Handler(BaseHTTPRequestHandler):
                 self.audit("login.failed", username, detail=reason, con=con)
                 con.commit()
                 raise ApiError(401, "Invalid username or password")
-            clear_fail(key)
-            token, now = secrets.token_urlsafe(32), int(time.time())
-            con.execute("DELETE FROM sessions WHERE expires_at<?", (now,))
-            con.execute("INSERT INTO sessions VALUES(?,?,?,?)", (sha(token), row["id"], now, now + SESSION_SECONDS))
-            con.execute("UPDATE users SET last_login=? WHERE id=?", (now, row["id"]))
-            self.audit("login.success", row["username"], con=con)
-            con.commit()
-            row = con.execute("SELECT * FROM users WHERE id=?", (row["id"],)).fetchone()
-        self.json(200, {"user": user_out(row), "gateway": bool(UP),
-                        "redirect": safe_redirect(clean(d.get("rd"), 2000))},
+            if row["totp_enabled"]:  # password was right; no session until the second factor checks out
+                return self.json(200, {"mfa_required": True, "mfa_token": mfa_issue(row["id"])})
+            self.complete_login(con, row, d.get("rd"))
+
+    def complete_login(self, con, row, rd, method=""):
+        clear_fail(f"{self.client_ip()}|{row['username']}")
+        token, now = secrets.token_urlsafe(32), int(time.time())
+        con.execute("DELETE FROM sessions WHERE expires_at<?", (now,))
+        con.execute("INSERT INTO sessions VALUES(?,?,?,?)", (sha(token), row["id"], now, now + SESSION_SECONDS))
+        con.execute("UPDATE users SET last_login=? WHERE id=?", (now, row["id"]))
+        self.audit("login.success", row["username"], detail=f"with {method}" if method else "", con=con)
+        con.commit()
+        row = con.execute("SELECT * FROM users WHERE id=?", (row["id"],)).fetchone()
+        self.json(200, {"user": user_out(row), "gateway": bool(UP), "require_2fa": REQUIRE_2FA,
+                        "redirect": safe_redirect(clean(rd, 2000))},
                   [self.cookie_hdr(token, SESSION_SECONDS)])
+
+    def second_factor(self, con, row, code):
+        """Checks a TOTP code or a one-time recovery code. Returns the method used, or None. Caller commits."""
+        c = norm_code(code)
+        if re.fullmatch(r"\d{6}", c):
+            step = verify_totp(row["totp_secret"], c, row["totp_last_step"])
+            if step is not None:
+                con.execute("UPDATE users SET totp_last_step=? WHERE id=?", (step, row["id"]))
+                return "2FA"
+        elif re.fullmatch(r"[a-z0-9]{10}", c):
+            if con.execute("DELETE FROM recovery_codes WHERE user_id=? AND code_hash=?", (row["id"], sha(c))).rowcount:
+                return "recovery code"
+        return None
+
+    def login_2fa(self):
+        d = self.body()
+        token, ip = str(d.get("mfa_token") or "")[:100], self.client_ip()
+        rec = mfa_peek(token)
+        if not rec:
+            raise ApiError(401, "Your sign-in expired. Please enter your password again.")
+        with closing(db()) as con:
+            row = con.execute("SELECT * FROM users WHERE id=?", (rec["uid"],)).fetchone()
+            if not row or row["disabled"] or not row["totp_enabled"]:
+                mfa_drop(token)
+                raise ApiError(401, "Your sign-in expired. Please enter your password again.")
+            username = row["username"]
+            if throttled(f"{ip}|{username}") or throttled(f"acct2fa|{username}"):
+                print(f"Login blocked from {ip} for user {username} (too many failed 2FA attempts)", flush=True)
+                self.audit("login.blocked", username, detail="too many failed 2FA attempts", con=con)
+                con.commit()
+                raise ApiError(429, "Too many attempts. Try again in a few minutes.")
+            if not mfa_try(token):
+                raise ApiError(401, "Too many wrong codes. Please enter your password again.")
+            method = self.second_factor(con, row, d.get("code"))
+            if not method:
+                note_fail(f"{ip}|{username}")
+                note_fail(f"acct2fa|{username}", 10, 300)  # per account, whatever the source IP
+                print(f"Login failed from {ip} for user {username} (wrong 2FA code)", flush=True)
+                self.audit("login.failed", username, detail="wrong 2FA code", con=con)
+                con.commit()
+                raise ApiError(401, "Invalid code")
+            mfa_drop(token)
+            self.complete_login(con, row, d.get("rd"), method)
+
+    def reauth(self, user, password, msg="Password is incorrect"):
+        key = f"reauth|{user['id']}"
+        if throttled(key):
+            raise ApiError(429, "Too many attempts. Try again in a minute.")
+        if not check_pw(str(password or ""), user["password_hash"]):
+            note_fail(key)
+            raise ApiError(400, msg)
+        clear_fail(key)
+
+    def twofa_api(self, action):
+        user, th = self.need_user()
+        d = self.body()
+        enabled = bool(user["totp_enabled"])
+        if action == "setup":
+            if enabled:
+                raise ApiError(400, "Two-factor authentication is already on")
+            self.reauth(user, d.get("password"))
+            secret = new_totp_secret()
+            with closing(db()) as con:
+                con.execute("UPDATE users SET totp_pending=? WHERE id=?", (secret, user["id"])); con.commit()
+            issuer, name = quote(TOTP_ISSUER), quote(user["username"])
+            return self.json(200, {"secret": secret, "uri": f"otpauth://totp/{issuer}:{name}?secret={secret}&issuer={issuer}"})
+        if action == "enable":
+            if enabled:
+                raise ApiError(400, "Two-factor authentication is already on")
+            pending, code = user["totp_pending"], norm_code(d.get("code"))
+            if not pending:
+                raise ApiError(400, "Please start the setup again")
+            step = verify_totp(pending, code) if re.fullmatch(r"\d{6}", code) else None
+            if step is None:
+                raise ApiError(400, "That code is not valid. Check the code and your device's clock, then try again.")
+            with closing(db()) as con:
+                con.execute("UPDATE users SET totp_secret=?, totp_pending='', totp_enabled=1, totp_last_step=? WHERE id=?",
+                            (pending, step, user["id"]))
+                codes = self.make_recovery_codes(con, user["id"])
+                con.execute("DELETE FROM sessions WHERE user_id=? AND token_hash!=?", (user["id"], th))
+                self.audit("2fa.enable", user["username"], user["username"], con=con)
+                con.commit()
+            return self.json(200, {"recovery_codes": codes})
+        if action in ("disable", "recovery"):
+            if not enabled:
+                raise ApiError(400, "Two-factor authentication is not on")
+            acct = f"acct2fa|{user['username']}"
+            if throttled(acct):
+                raise ApiError(429, "Too many attempts. Try again in a few minutes.")
+            self.reauth(user, d.get("password"))
+            with closing(db()) as con:
+                if not self.second_factor(con, user, d.get("code")):
+                    note_fail(acct, 10, 300)
+                    raise ApiError(400, "That authentication code is not valid")
+                if action == "disable":
+                    con.execute("UPDATE users SET totp_secret='', totp_pending='', totp_enabled=0, totp_last_step=0 WHERE id=?", (user["id"],))
+                    con.execute("DELETE FROM recovery_codes WHERE user_id=?", (user["id"],))
+                    self.audit("2fa.disable", user["username"], user["username"], con=con)
+                    con.commit()
+                    return self.json(200, {"ok": True})
+                codes = self.make_recovery_codes(con, user["id"])
+                self.audit("2fa.recovery", user["username"], user["username"], "new recovery codes generated", con=con)
+                con.commit()
+            return self.json(200, {"recovery_codes": codes})
+        raise ApiError(404, "Not found")
+
+    def make_recovery_codes(self, con, uid):
+        codes = new_recovery_codes()
+        con.execute("DELETE FROM recovery_codes WHERE user_id=?", (uid,))
+        con.executemany("INSERT INTO recovery_codes(user_id, code_hash) VALUES(?,?)", [(uid, sha(norm_code(c))) for c in codes])
+        return codes
 
     def change_own_password(self):
         user, th = self.need_user()
         d = self.body()
-        if not check_pw(str(d.get("current") or ""), user["password_hash"]):
-            raise ApiError(400, "Current password is incorrect")
+        self.reauth(user, d.get("current"), "Current password is incorrect")
         new = str(d.get("new") or "")
         if len(new) < MIN_PW or len(new) > 256:
             raise ApiError(400, f"New password must be at least {MIN_PW} characters")
@@ -684,7 +899,7 @@ class Handler(BaseHTTPRequestHandler):
         elif flt == "login":
             where.append("(action LIKE 'login.%' OR action='logout')")
         elif flt == "user":
-            where.append("(action LIKE 'user.%' OR action LIKE 'password.%')")
+            where.append("(action LIKE 'user.%' OR action LIKE 'password.%' OR action LIKE '2fa.%')")
         if search:
             like = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             cols = ("action", "actor", "target", "ip", "detail")
@@ -787,6 +1002,12 @@ class Handler(BaseHTTPRequestHandler):
                     sets += ["password_hash=?", "pw_default=0"]; vals.append(hash_pw(pw))
                     changed.append("password")
                     kill_sessions = kill_sessions or not me
+                if d.get("reset_2fa") and target["totp_enabled"]:
+                    if me:
+                        raise ApiError(400, "Use the Disable button in My account to turn off your own 2FA")
+                    sets += ["totp_secret=''", "totp_pending=''", "totp_enabled=0", "totp_last_step=0"]
+                    con.execute("DELETE FROM recovery_codes WHERE user_id=?", (uid,))
+                    changed.append("2fa reset"); kill_sessions = True
                 if sets:
                     con.execute(f"UPDATE users SET {', '.join(sets)} WHERE id=?", (*vals, uid))
                 if kill_sessions:

@@ -1,6 +1,6 @@
 'use strict';
 const root = document.getElementById('app');
-const state = { me: null, users: [], q: '', gateway: false,
+const state = { me: null, users: [], q: '', gateway: false, require2fa: false, recovery: 0,
   audit: { filter: '', q: '', offset: 0, limit: 25, total: 0, entries: [] } };
 const API = '/_auth/api';
 // When served at any URL outside /_auth/, we are the login gate in front of the proxied app.
@@ -97,9 +97,32 @@ const fmtDateTime = ts => new Date(ts * 1000).toLocaleString([], { dateStyle: 'm
 const fmtDate = ts => ts ? new Date(ts * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'Never';
 
 /* ---------- login ---------- */
+function setMe(d) {
+  state.me = d.user; state.gateway = d.gateway; state.require2fa = !!d.require_2fa; state.recovery = d.recovery_remaining || 0;
+}
+async function reloadMe() { setMe(await api('GET', API + '/me')); await renderDashboard(); }
+
+async function finishLogin(d) {
+  if (d.user.theme) applyTheme(d.user.theme);
+  if (GATE) return location.reload();           // now authenticated: the same URL is proxied to the app
+  if (d.redirect) return location.replace(d.redirect);
+  await reloadMe();
+}
+
+function loginShell(title, sub, form, focus) {
+  root.replaceChildren(h('div', { class: 'login' },
+    h('div', { class: 'corner' }, themeSwitch()),
+    h('div', { class: 'card' },
+      h('div', { class: 'logo' }, icon('logo'), 'Homelab Auth'),
+      h('h1', null, title),
+      h('p', { class: 'muted' }, sub),
+      form)));
+  if (focus) focus.focus();
+}
+
 function renderLogin(rd) {
   const err = h('div', { class: 'err', role: 'alert' });
-  const user = h('input', { type: 'text', autocomplete: 'username', required: true, autofocus: true, autocapitalize: 'none' });
+  const user = h('input', { type: 'text', autocomplete: 'username', required: true, autocapitalize: 'none' });
   const pass = h('input', { type: 'password', autocomplete: 'current-password', required: true });
   const btn = h('button', { class: 'btn primary', type: 'submit' }, 'Sign in');
   const form = h('form', { class: 'form' },
@@ -108,20 +131,29 @@ function renderLogin(rd) {
     ev.preventDefault(); err.textContent = ''; btn.disabled = true;
     try {
       const d = await api('POST', API + '/login', { username: user.value, password: pass.value, rd });
-      if (d.user.theme) applyTheme(d.user.theme);
-      if (GATE) return location.reload();           // now authenticated: same URL is proxied to the app
-      if (d.redirect) return location.replace(d.redirect);
-      state.me = d.user; state.gateway = d.gateway; await renderDashboard();
+      if (d.mfa_required) return renderMfa(d.mfa_token, rd);
+      await finishLogin(d);
     } catch (e) { err.textContent = e.message; pass.value = ''; pass.focus(); }
     finally { btn.disabled = false; }
   });
-  root.replaceChildren(h('div', { class: 'login' },
-    h('div', { class: 'corner' }, themeSwitch()),
-    h('div', { class: 'card' },
-      h('div', { class: 'logo' }, icon('logo'), 'Homelab Auth'),
-      h('h1', null, 'Welcome back'),
-      h('p', { class: 'muted' }, 'Sign in to continue'),
-      form)));
+  loginShell('Welcome back', 'Sign in to continue', form, user);
+}
+
+function renderMfa(token, rd) {
+  const err = h('div', { class: 'err', role: 'alert' });
+  const code = h('input', { type: 'text', autocomplete: 'one-time-code', required: true, autocapitalize: 'none', spellcheck: false, placeholder: '123456', 'aria-label': 'Authentication code' });
+  const btn = h('button', { class: 'btn primary', type: 'submit' }, 'Verify');
+  const form = h('form', { class: 'form' },
+    h('label', null, 'Authentication code', code,
+      h('span', { class: 'hint' }, 'Enter the 6-digit code from your authenticator app, or one of your recovery codes.')),
+    err, btn, h('button', { class: 'btn ghost', type: 'button', onclick: () => renderLogin(rd) }, 'Back'));
+  form.addEventListener('submit', async ev => {
+    ev.preventDefault(); err.textContent = ''; btn.disabled = true;
+    try { await finishLogin(await api('POST', API + '/login/2fa', { mfa_token: token, code: code.value, rd })); }
+    catch (e) { err.textContent = e.message; code.value = ''; code.focus(); }
+    finally { btn.disabled = false; }
+  });
+  loginShell('Two-factor authentication', 'Confirm it is you to continue', form, code);
 }
 
 /* ---------- dashboard ---------- */
@@ -141,12 +173,17 @@ async function renderDashboard() {
     main.append(h('div', { class: 'banner' }, h('span', null, 'You are still using the default password. Please change it.'),
       h('button', { class: 'btn', onclick: ownPasswordDialog }, icon('key'), 'Change password')));
   }
+  if (state.require2fa && !me.totp_enabled) {
+    main.append(h('div', { class: 'banner' }, h('span', null, 'Two-factor authentication is required. Turn it on to access your apps.'),
+      h('button', { class: 'btn', onclick: enable2faDialog }, icon('key'), 'Turn on')));
+  }
   main.append(h('section', { class: 'card' },
     h('div', { class: 'card-head' }, h('h2', null, 'My account'),
       h('button', { class: 'btn', onclick: ownPasswordDialog }, icon('key'), 'Change password')),
     h('div', { class: 'card-body kv' },
       kv('Username', me.username), kv('Name', me.display_name || '—'), kv('Email', me.email || '—'),
       kv('Groups', me.groups.length ? me.groups.join(', ') : '—'), kv('Last sign-in', fmtDate(me.last_login)))));
+  main.append(twofaCard());
   if (me.is_admin) main.append(usersCard(), auditCard());
   root.replaceChildren(top, main);
 }
@@ -171,7 +208,7 @@ function usersCard() {
           h('div', null, h('div', { class: 'n' }, u.display_name || u.username), h('div', { class: 'muted' }, '@' + u.username)))),
         h('td', null, u.email || '—'),
         h('td', null, u.groups.length ? u.groups.map(g => h('span', { class: 'chip' }, g)) : '—'),
-        h('td', null, h('span', { class: u.is_admin ? 'role-admin' : '' }, u.is_admin ? 'Admin' : 'User')),
+        h('td', null, h('span', { class: u.is_admin ? 'role-admin' : '' }, u.is_admin ? 'Admin' : 'User'), u.totp_enabled ? h('span', { class: 'chip chip-gap', title: 'Two-factor authentication is on' }, '2FA') : null),
         h('td', null, h('span', { class: 'badge' }, h('span', { class: 'dot' + (u.disabled ? ' off' : '') }), u.disabled ? 'Disabled' : 'Active')),
         h('td', { class: 'muted' }, fmtDate(u.last_login)),
         h('td', { class: 'actions' },
@@ -200,7 +237,8 @@ function userDialog(u) {
     groups: h('input', { type: 'text', value: edit ? u.groups.join(', ') : '', autocomplete: 'off', placeholder: 'media, admins' }),
     password: h('input', { type: 'password', required: !edit, autocomplete: 'new-password', minLength: 8 }),
     admin: h('input', { type: 'checkbox', checked: edit && u.is_admin, disabled: edit && u.id === state.me.id }),
-    disabled: h('input', { type: 'checkbox', checked: edit && u.disabled, disabled: edit && u.id === state.me.id })
+    disabled: h('input', { type: 'checkbox', checked: edit && u.disabled, disabled: edit && u.id === state.me.id }),
+    reset2fa: edit && u.totp_enabled && u.id !== state.me.id ? h('input', { type: 'checkbox' }) : null
   };
   openDialog({
     title: edit ? 'Edit ' + u.username : 'Add user', submit: edit ? 'Save changes' : 'Create user',
@@ -211,11 +249,13 @@ function userDialog(u) {
       h('label', null, 'Groups', f.groups, h('span', { class: 'hint' }, 'Comma separated. Used for per-app access (e.g. ?group=media).')),
       h('label', null, edit ? 'New password' : 'Password', f.password, h('span', { class: 'hint' }, edit ? 'Leave blank to keep the current password. Minimum 8 characters.' : 'Minimum 8 characters.')),
       h('label', { class: 'check' }, f.admin, 'Administrator'),
-      edit ? h('label', { class: 'check' }, f.disabled, 'Disabled (cannot sign in)') : null
+      edit ? h('label', { class: 'check' }, f.disabled, 'Disabled (cannot sign in)') : null,
+      f.reset2fa ? h('label', { class: 'check' }, f.reset2fa, 'Reset two-factor authentication (they must set it up again)') : null
     ],
     onSubmit: async () => {
       const payload = { display_name: f.name.value, email: f.email.value, groups: f.groups.value, is_admin: f.admin.checked };
       if (f.password.value) payload.password = f.password.value;
+      if (f.reset2fa && f.reset2fa.checked) payload.reset_2fa = true;
       if (edit) { payload.disabled = f.disabled.checked; await api('PATCH', API + '/users/' + u.id, payload); }
       else { payload.username = f.username.value; await api('POST', API + '/users', payload); }
       toast(edit ? 'User updated' : 'User created');
@@ -247,11 +287,98 @@ function ownPasswordDialog() {
   });
 }
 
+/* ---------- two-factor authentication ---------- */
+function twofaCard() {
+  const me = state.me, on = me.totp_enabled;
+  const low = on && state.recovery <= 2;
+  return h('section', { class: 'card', id: 'twofa-card' },
+    h('div', { class: 'card-head' },
+      h('div', null, h('h2', null, 'Two-factor authentication'),
+        h('div', { class: 'muted small' }, 'Ask for a code from an authenticator app when you sign in')),
+      h('span', { class: 'tag ' + (on ? 'ok' : '') }, on ? 'On' : 'Off')),
+    h('div', { class: 'card-body row' },
+      h('div', { class: 'muted' }, on
+        ? (state.recovery + ' recovery code' + (state.recovery === 1 ? '' : 's') + ' left' + (low ? '. Consider generating new ones.' : ''))
+        : 'Works with any authenticator app (Aegis, Google Authenticator, Authy, 1Password, Bitwarden…).'),
+      h('div', { class: 'toolbar' }, on
+        ? [h('button', { class: 'btn', onclick: recoveryDialog }, 'New recovery codes'),
+           h('button', { class: 'btn danger', onclick: disable2faDialog }, 'Turn off')]
+        : h('button', { class: 'btn primary', onclick: enable2faDialog }, icon('key'), 'Turn on'))));
+}
+
+function enable2faDialog() {
+  const pw = h('input', { type: 'password', required: true, autocomplete: 'current-password' });
+  openDialog({
+    title: 'Turn on two-factor authentication', submit: 'Continue',
+    fields: [h('p', { class: 'muted' }, 'Confirm your password to begin.'), h('label', null, 'Password', pw)],
+    onSubmit: async () => { const d = await api('POST', API + '/me/2fa/setup', { password: pw.value }); setTimeout(() => scanDialog(d), 0); }
+  });
+}
+
+function scanDialog(d) {
+  const canvas = h('canvas', { class: 'qr', role: 'img', 'aria-label': 'QR code for your authenticator app' });
+  let scanned = true;
+  try { QR.draw(canvas, d.uri); } catch (e) { scanned = false; }
+  const code = h('input', { type: 'text', required: true, autocomplete: 'one-time-code', maxLength: 7, placeholder: '123456', pattern: '[0-9 ]{6,7}' });
+  code.setAttribute('inputmode', 'numeric');
+  openDialog({
+    title: 'Set up your authenticator app', submit: 'Verify and turn on',
+    fields: [
+      h('p', { class: 'muted' }, scanned ? 'Scan this QR code with your authenticator app, then enter the 6-digit code it shows.'
+                                        : 'Enter this key in your authenticator app, then enter the 6-digit code it shows.'),
+      scanned ? canvas : null,
+      h('div', { class: 'muted small center' }, scanned ? 'Cannot scan? Type this key instead:' : 'Key:'),
+      h('code', { class: 'secret' }, d.secret.match(/.{1,4}/g).join(' ')),
+      h('label', null, 'Code', code)
+    ],
+    onSubmit: async () => {
+      const r = await api('POST', API + '/me/2fa/enable', { code: code.value });
+      await reloadMe();
+      setTimeout(() => codesDialog(r.recovery_codes), 0);
+    }
+  });
+}
+
+function codesDialog(codes) {
+  const text = codes.join('\n');
+  const pre = h('pre', { class: 'codes' }, text);
+  const copy = h('button', { class: 'btn', type: 'button', onclick: async () => {
+    try { await navigator.clipboard.writeText(text); toast('Copied'); }
+    catch (e) { const r = document.createRange(); r.selectNodeContents(pre); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); toast('Selected. Press Ctrl+C to copy'); }
+  } }, 'Copy');
+  const save = h('button', { class: 'btn', type: 'button', onclick: () => {
+    const a = h('a', { href: URL.createObjectURL(new Blob(['Homelab Auth recovery codes for ' + state.me.username + '\n\n' + text + '\n'], { type: 'text/plain' })), download: 'homelab-auth-recovery-codes.txt' });
+    document.body.append(a); a.click(); a.remove();
+  } }, 'Download');
+  openDialog({
+    title: 'Save your recovery codes', submit: 'I have saved them',
+    fields: [h('p', { class: 'muted' }, 'If you lose your authenticator app, each of these codes lets you sign in once. They will not be shown again.'),
+             pre, h('div', { class: 'toolbar' }, copy, save)],
+    onSubmit: async () => {}
+  });
+}
+
+function reauthDialog({ title, submit, danger, hint, path, done }) {
+  const pw = h('input', { type: 'password', required: true, autocomplete: 'current-password' });
+  const code = h('input', { type: 'text', required: true, autocomplete: 'one-time-code', autocapitalize: 'none', spellcheck: false, placeholder: '123456 or a recovery code' });
+  openDialog({
+    title, submit, danger,
+    fields: [h('p', { class: 'muted' }, hint), h('label', null, 'Password', pw),
+             h('label', null, 'Authentication code', code, h('span', { class: 'hint' }, 'From your app, or one of your recovery codes.'))],
+    onSubmit: async () => { const r = await api('POST', API + path, { password: pw.value, code: code.value }); await reloadMe(); setTimeout(() => done(r), 0); }
+  });
+}
+const disable2faDialog = () => reauthDialog({ title: 'Turn off two-factor authentication', submit: 'Turn off', danger: true,
+  hint: 'Your account will be protected by your password only.', path: '/me/2fa/disable', done: () => toast('Two-factor authentication is off') });
+const recoveryDialog = () => reauthDialog({ title: 'New recovery codes', submit: 'Generate',
+  hint: 'This replaces all of your existing recovery codes.', path: '/me/2fa/recovery', done: r => codesDialog(r.recovery_codes) });
+
 /* ---------- audit log ---------- */
 const AUDIT_LABELS = {
   'login.success': ['Signed in', 'ok'], 'login.failed': ['Login failed', 'bad'], 'login.blocked': ['Login blocked', 'bad'],
   'logout': ['Signed out', ''], 'password.change': ['Password changed', ''], 'user.create': ['User created', ''],
-  'user.update': ['User updated', ''], 'user.delete': ['User deleted', 'bad'], 'audit.clear': ['Log cleared', 'warn']
+  'user.update': ['User updated', ''], 'user.delete': ['User deleted', 'bad'], 'audit.clear': ['Log cleared', 'warn'],
+  '2fa.enable': ['2FA enabled', 'ok'], '2fa.disable': ['2FA disabled', 'warn'], '2fa.recovery': ['Recovery codes renewed', '']
 };
 
 function auditCard() {
@@ -327,7 +454,7 @@ function auditCard() {
   try {
     const d = await api('GET', API + '/me' + (rd ? '?rd=' + encodeURIComponent(rd) : ''));
     if (d.redirect) return location.replace(d.redirect);
-    state.me = d.user; state.gateway = d.gateway; await renderDashboard();
+    setMe(d); await renderDashboard();
   } catch (e) {
     if (e.status === 401) renderLogin(rd);
     else root.replaceChildren(h('div', { class: 'login' }, h('div', { class: 'card' }, e.message)));

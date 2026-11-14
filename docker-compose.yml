@@ -1,3 +1,6 @@
+# Homelab Auth: a login gate + reverse proxy in front of an internal app.
+# One container, SQLite in the "data" volume. Only this service publishes a port;
+# the protected app is reachable *only* through it.
 name: homelab-auth
 
 services:
@@ -23,6 +26,8 @@ services:
       SESSION_HOURS: ${SESSION_HOURS:-168}
       TRUST_PROXY: ${TRUST_PROXY:-false}       # true if another reverse proxy sits in front of this
       AUDIT_MAX_ROWS: ${AUDIT_MAX_ROWS:-50000} # audit log entries to keep
+      REQUIRE_2FA: ${REQUIRE_2FA:-false}       # true = everyone must set up 2FA before reaching the app
+      TOTP_ISSUER: ${TOTP_ISSUER:-Homelab Auth}
       # Only needed for the optional forward-auth mode (see README):
       PUBLIC_URL: ${PUBLIC_URL:-}
       COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
