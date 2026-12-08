@@ -43,6 +43,7 @@ if UP_TLS:
 
 REQUIRE_2FA = env("REQUIRE_2FA", "false").lower() == "true"  # users without 2FA can only reach /_auth/ to set it up
 TOTP_ISSUER = env("TOTP_ISSUER", "Homelab Auth")
+APP_VERSION = re.sub(r"[^A-Za-z0-9._+-]", "", env("APP_VERSION", "dev"))[:40] or "dev"  # set at image build time from the git tag
 AUDIT_MAX_ROWS = int(env("AUDIT_MAX_ROWS", "50000"))  # oldest entries are pruned beyond this
 
 COOKIE = "hl_session"
@@ -696,7 +697,7 @@ class Handler(BaseHTTPRequestHandler):
             with closing(db()) as con:
                 left = con.execute("SELECT COUNT(*) FROM recovery_codes WHERE user_id=?", (user["id"],)).fetchone()[0]
             return self.json(200, {"user": user_out(user), "gateway": bool(UP), "require_2fa": REQUIRE_2FA,
-                                   "recovery_remaining": left,
+                                   "recovery_remaining": left, "version": APP_VERSION,
                                    "redirect": safe_redirect((q.get("rd") or [""])[0])})
         if p == ["me", "theme"] and m == "POST":
             user, _ = self.need_user()

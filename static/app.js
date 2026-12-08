@@ -1,6 +1,6 @@
 'use strict';
 const root = document.getElementById('app');
-const state = { me: null, users: [], q: '', gateway: false, require2fa: false, recovery: 0,
+const state = { me: null, users: [], q: '', gateway: false, require2fa: false, recovery: 0, version: '',
   audit: { filter: '', q: '', offset: 0, limit: 25, total: 0, entries: [] } };
 const API = '/_auth/api';
 // When served at any URL outside /_auth/, we are the login gate in front of the proxied app.
@@ -98,7 +98,7 @@ const fmtDate = ts => ts ? new Date(ts * 1000).toLocaleString([], { dateStyle: '
 
 /* ---------- login ---------- */
 function setMe(d) {
-  state.me = d.user; state.gateway = d.gateway; state.require2fa = !!d.require_2fa; state.recovery = d.recovery_remaining || 0;
+  state.me = d.user; state.gateway = d.gateway; state.require2fa = !!d.require_2fa; state.recovery = d.recovery_remaining || 0; state.version = d.version || '';
 }
 async function reloadMe() { setMe(await api('GET', API + '/me')); await renderDashboard(); }
 
@@ -185,7 +185,9 @@ async function renderDashboard() {
       kv('Groups', me.groups.length ? me.groups.join(', ') : '—'), kv('Last sign-in', fmtDate(me.last_login)))));
   main.append(twofaCard());
   if (me.is_admin) main.append(usersCard(), auditCard());
-  root.replaceChildren(top, main);
+  const v = state.version;
+  const footer = h('footer', { class: 'footer' }, 'Homelab Auth' + (v ? ' ' + (/^\d/.test(v) ? 'v' + v : v) : ''));
+  root.replaceChildren(top, main, footer);
 }
 const kv = (k, v) => h('div', null, h('div', { class: 'k' }, k), h('div', { class: 'v' }, v));
 

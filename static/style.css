@@ -92,6 +92,8 @@ background:color-mix(in srgb,var(--primary) 18%,transparent);color:var(--primary
 .role-admin{color:var(--primary);font-weight:600}
 .empty{padding:36px;text-align:center;color:var(--muted)}
 
+.footer{text-align:center;color:var(--muted);font-size:12px;padding:0 16px 32px}
+
 /* two-factor */
 .card-body.row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
 .qr{display:block;margin:0 auto;width:220px;height:220px;image-rendering:pixelated;border-radius:10px;border:1px solid var(--border);background:#fff}

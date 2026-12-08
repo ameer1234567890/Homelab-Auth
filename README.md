@@ -24,6 +24,11 @@ container port, e.g. `http://jellyfin:8096`.
 To build the image yourself instead, replace the `image:` line with `build: .` and run
 `docker compose up -d --build`.
 
+## Version
+The footer of the `/_auth/` pages (after sign-in) shows the version. Images built by the GitHub workflow get it
+from the git tag (`v1.2.3` shows `v1.2.3`; a manual run shows the tag you entered). Local builds show `dev`
+unless you pass one: `docker build --build-arg VERSION=1.2.3 .` (or `build.args.VERSION` in compose).
+
 ## Managing users / signing out
 Everything of this service lives under **`/_auth/`** (that path is reserved, all other paths go to your app):
 - `http://<host>:8080/_auth/` → user management (admins), change password, dark-mode switch, "Open app", sign out
