@@ -1,4 +1,4 @@
-name: Build Docker Container
+name: Build and Release
 
 on:
   push:
@@ -70,3 +70,65 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: VERSION=${{ steps.meta.outputs.version }}
+
+  release:
+    # Runs only for version tags, and only after the images were pushed successfully.
+    needs: docker
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      -
+        name: Check out
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0   # full history + tags, to list the commits since the previous release
+      -
+        name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+
+          # compose file pinned to this exact version, attached to the release
+          mkdir -p dist
+          sed "s|\(homelab-auth\):latest|\1:${VERSION}|" docker-compose.yml > dist/docker-compose.yml
+          grep -q "homelab-auth:${VERSION}" dist/docker-compose.yml
+
+          # re-running the workflow must not fail because the release already exists
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, refreshing its assets only."
+            gh release upload "$TAG" dist/docker-compose.yml --clobber
+            exit 0
+          fi
+
+          PREV="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          RANGE="${PREV:+$PREV..}$TAG"
+
+          {
+            echo "## Docker image"
+            echo
+            echo '```bash'
+            echo "docker pull ghcr.io/${OWNER}/homelab-auth:${VERSION}"
+            echo "docker pull ${DOCKERHUB_IMAGE}:${VERSION}"
+            echo '```'
+            echo
+            echo "Multi-arch: ${BUILD_PLATFORMS}. The attached \`docker-compose.yml\` is pinned to this version."
+            echo
+            echo "## Changes"
+            echo
+            git log "$RANGE" --no-merges --pretty='- %s (%h)'
+            if [ -n "$PREV" ]; then
+              echo
+              echo "**Full changelog**: https://github.com/${REPO}/compare/${PREV}...${TAG}"
+            fi
+          } > notes.md
+
+          ARGS=(--title "$TAG" --notes-file notes.md --verify-tag)
+          if [[ "$TAG" == *-* ]]; then ARGS+=(--prerelease); fi   # e.g. v1.0.0-rc1
+          gh release create "$TAG" dist/docker-compose.yml "${ARGS[@]}"

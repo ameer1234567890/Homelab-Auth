@@ -29,6 +29,18 @@ The footer of the `/_auth/` pages (after sign-in) shows the version. Images buil
 from the git tag (`v1.2.3` shows `v1.2.3`; a manual run shows the tag you entered). Local builds show `dev`
 unless you pass one: `docker build --build-arg VERSION=1.2.3 .` (or `build.args.VERSION` in compose).
 
+## Releasing
+Releases are automated by `.github/workflows/build.yml`:
+```bash
+git tag v1.2.3
+git push origin v1.2.3
+```
+The workflow builds the multi-arch image, pushes `1.2.3` (and `latest`, for stable versions) to Docker Hub and
+ghcr.io, then publishes a GitHub Release for the tag with the pull commands, the commits since the previous tag,
+and a `docker-compose.yml` pinned to that version. Tags containing a dash (`v1.3.0-rc1`) become pre-releases and
+don't move `latest`. Re-running the workflow is safe: an existing release is kept and only its assets refreshed.
+You can also run the workflow manually to push a one-off image tag; that does not create a release.
+
 ## Managing users / signing out
 Everything of this service lives under **`/_auth/`** (that path is reserved, all other paths go to your app):
 - `http://<host>:8080/_auth/` → user management (admins), change password, dark-mode switch, "Open app", sign out
