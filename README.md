@@ -35,11 +35,26 @@ Releases are automated by `.github/workflows/build.yml`:
 git tag v1.2.3
 git push origin v1.2.3
 ```
-The workflow builds the multi-arch image, pushes `1.2.3` (and `latest`, for stable versions) to Docker Hub and
+The workflow first runs the test suite (below), and only if it passes builds the multi-arch image, pushes `1.2.3` (and `latest`, for stable versions) to Docker Hub and
 ghcr.io, then publishes a GitHub Release for the tag with the pull commands, the commits since the previous tag,
 and a `docker-compose.yml` pinned to that version. Tags containing a dash (`v1.3.0-rc1`) become pre-releases and
 don't move `latest`. Re-running the workflow is safe: an existing release is kept and only its assets refreshed.
 You can also run the workflow manually to push a one-off image tag; that does not create a release.
+
+## Tests
+```bash
+python -m unittest discover -s tests -v
+```
+Standard library only; it starts the app (and a stand-in upstream app) on free ports with temporary databases.
+It covers sign-in and lockouts, user management, the audit log, 2FA (including replay and recovery codes), the
+reverse proxy (header spoofing, streaming, WebSockets, redirects, large and chunked uploads, `REQUIRE_2FA`),
+upgrading an old database, and the TOTP maths against the RFC 6238 vectors. The QR-code test reads the generated
+codes back with a real decoder; it runs when `opencv-python-headless`, `numpy` and `node` are installed and is
+skipped otherwise.
+
+On GitHub, `.github/workflows/tests.yml` runs the suite on every push and pull request, plus a smoke test that
+builds the Docker image, starts it on a root-owned data directory, signs in, and checks the version and file
+ownership. `build.yml` calls the same workflow first: no image is pushed and no release is created unless it passes.
 
 ## Managing users / signing out
 Everything of this service lives under **`/_auth/`** (that path is reserved, all other paths go to your app):

@@ -1,0 +1,75 @@
+name: Tests
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:   # also called by build.yml, so a release only proceeds when these pass
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Unit and integration tests
+    runs-on: ubuntu-latest
+    steps:
+      -
+        name: Check out
+        uses: actions/checkout@v6
+      -
+        name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      -
+        name: Install QR test dependencies
+        run: pip install opencv-python-headless numpy
+      -
+        name: Syntax checks
+        run: |
+          python -m py_compile app.py
+          for f in static/*.js; do node --check "$f"; done
+      -
+        name: Run tests
+        run: python -m unittest discover -s tests -v
+
+  image:
+    name: Docker image smoke test
+    runs-on: ubuntu-latest
+    steps:
+      -
+        name: Check out
+        uses: actions/checkout@v6
+      -
+        name: Validate compose file
+        run: docker compose config --quiet
+      -
+        name: Build image
+        run: docker build --build-arg VERSION=9.9.9 -t homelab-auth:test .
+      -
+        name: Start container with a root-owned data directory
+        run: |
+          mkdir data
+          sudo chown root:root data
+          docker run -d --name homelab-auth-test -p 8080:8080 -v "$PWD/data:/data" homelab-auth:test
+      -
+        name: Wait until it responds
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/_auth/healthz >/dev/null 2>&1; then exit 0; fi
+            sleep 1
+          done
+          echo "Container did not become ready" >&2
+          exit 1
+      -
+        name: Check sign-in, version and permissions
+        run: |
+          curl -fsS -c jar -X POST http://localhost:8080/_auth/api/login -H 'X-Requested-With: fetch' -H 'Content-Type: application/json' -d '{"username":"admin","password":"password123"}' | grep -q '"username": "admin"'
+          curl -fsS -b jar http://localhost:8080/_auth/api/me | grep -q '"version": "9.9.9"'
+          docker exec homelab-auth-test grep '^Uid' /proc/1/status | grep -q 10001
+          test "$(stat -c %u data/auth.db)" = 10001
+      -
+        name: Show container logs
+        if: failure()
+        run: docker logs homelab-auth-test
